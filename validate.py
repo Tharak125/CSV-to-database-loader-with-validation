@@ -2,14 +2,28 @@
 
 Every rejected row keeps its original source line number and a human-readable
 reason, so a person can open rejects.csv and fix the file by hand.
+
+Validation runs in two passes per row. Column rules come first (type, bounds,
+pattern, uniqueness); cross-column checks run afterwards, against the coerced
+values, so a rule can compare two dates without re-parsing either of them.
 """
 
+import operator
 import re
 from datetime import datetime
 
 import pandas as pd
 
-from .config import ColumnRule, TableSchema
+from .config import ColumnRule, CrossColumnCheck, TableSchema
+
+_OPS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
+}
 
 
 class ValidationResult:
@@ -126,6 +140,51 @@ def _check_constraints(value, rule: ColumnRule) -> list[tuple[str, str]]:
     return errors
 
 
+def _run_check(
+    check: CrossColumnCheck, record: dict, unusable: set[str]
+) -> tuple[str, str] | None:
+    """Evaluate one cross-column check against a row's coerced values.
+
+    Returns an (rule_key, message) error, or None if the row satisfies the check
+    or the check does not apply to it.
+    """
+    referenced = [check.column, check.other, check.when_column]
+    if any(name in unusable for name in referenced if name is not None):
+        # A column this check depends on already failed its own rules; a second
+        # error about the same value would only add noise to the rejects file.
+        return None
+
+    if check.when_column is not None:
+        if record.get(check.when_column) not in check.when_values:
+            return None
+
+    key = f"check: {check.name}"
+    left = record.get(check.column)
+
+    if check.op == "present":
+        if left is None:
+            return key, check.message or f"{check.name}: {check.describe()}"
+        return None
+
+    right = record.get(check.other) if check.other is not None else check.value
+    if left is None or right is None:
+        return None      # nothing to compare; column rules own missing values
+
+    try:
+        satisfied = _OPS[check.op](left, right)
+    except TypeError:
+        return (
+            f"{key} (type mismatch)",
+            f"{check.name}: cannot compare {left!r} to {right!r}",
+        )
+
+    if satisfied:
+        return None
+
+    detail = f"{check.name}: {left!r} fails '{check.describe()}'"
+    return key, check.message or detail
+
+
 def validate(df: pd.DataFrame, schema: TableSchema) -> ValidationResult:
     missing = [c for c in schema.column_names if c not in df.columns]
     if missing:
@@ -141,6 +200,7 @@ def validate(df: pd.DataFrame, schema: TableSchema) -> ValidationResult:
 
     for position, (_, row) in enumerate(df.iterrows(), start=2):  # line 1 = header
         record, errors = {}, []
+        unusable: set[str] = set()   # columns whose value cannot be trusted
 
         for rule in schema.columns:
             value, coerce_error = _coerce(row[rule.name], rule)
@@ -148,6 +208,7 @@ def validate(df: pd.DataFrame, schema: TableSchema) -> ValidationResult:
             if coerce_error:
                 errors.append(coerce_error)
                 record[rule.name] = None
+                unusable.add(rule.name)
                 continue
 
             if value is None:
@@ -156,10 +217,14 @@ def validate(df: pd.DataFrame, schema: TableSchema) -> ValidationResult:
                         f"{rule.name}: missing required value",
                         f"{rule.name}: required value is missing",
                     ))
+                    unusable.add(rule.name)
                 record[rule.name] = None
                 continue
 
-            errors.extend(_check_constraints(value, rule))
+            column_errors = _check_constraints(value, rule)
+            if column_errors:
+                errors.extend(column_errors)
+                unusable.add(rule.name)
 
             if rule.unique:
                 if value in seen[rule.name]:
@@ -171,6 +236,11 @@ def validate(df: pd.DataFrame, schema: TableSchema) -> ValidationResult:
                     seen[rule.name].add(value)
 
             record[rule.name] = value
+
+        for check in schema.checks:
+            error = _run_check(check, record, unusable)
+            if error:
+                errors.append(error)
 
         if errors:
             for key, _ in errors:

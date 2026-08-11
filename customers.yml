@@ -2,6 +2,7 @@
 # Each key under `columns` maps to a column in the CSV.
 
 table: customers
+key: customer_id             # column matched on by --mode upsert
 max_reject_rate: 0.20        # block the load if more than 20% of rows fail
 allow_extra_columns: true
 
@@ -27,6 +28,7 @@ columns:
     type: date
     required: true
     date_format: "%Y-%m-%d"
+    min: 2015-01-01          # the company did not exist before this
 
   age:
     type: integer
@@ -45,3 +47,36 @@ columns:
   is_active:
     type: boolean
     required: true
+
+# Rules that need more than one column, checked after every column rule passes.
+checks:
+  - name: enterprise_has_value
+    column: lifetime_value
+    op: ">="
+    value: 1000
+    when:
+      column: plan
+      equals: enterprise
+    message: "lifetime_value: enterprise accounts must be worth at least 1000"
+
+  - name: paid_plans_know_age
+    column: age
+    op: present
+    when:
+      column: plan
+      in: ["pro", "enterprise"]
+    message: "age: required for paid plans"
+
+  - name: inactive_has_no_value
+    column: lifetime_value
+    op: "=="
+    value: 0
+    when:
+      column: is_active
+      equals: false
+    message: "lifetime_value: closed accounts should be zeroed out"
+
+# Compare this run's reject rate against previous runs in `load_runs`.
+trend:
+  window: 10                 # how many past runs form the baseline
+  tolerance: 2.0             # alert above baseline * tolerance
