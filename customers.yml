@@ -1,0 +1,47 @@
+# Validation rules for the customers feed.
+# Each key under `columns` maps to a column in the CSV.
+
+table: customers
+max_reject_rate: 0.20        # block the load if more than 20% of rows fail
+allow_extra_columns: true
+
+columns:
+  customer_id:
+    type: integer
+    required: true
+    unique: true
+    min: 1
+
+  full_name:
+    type: string
+    required: true
+    regex: "[A-Za-z .'-]{2,60}"
+
+  email:
+    type: string
+    required: true
+    unique: true
+    regex: "[^@\\s]+@[^@\\s]+\\.[A-Za-z]{2,}"
+
+  signup_date:
+    type: date
+    required: true
+    date_format: "%Y-%m-%d"
+
+  age:
+    type: integer
+    min: 18
+    max: 120
+
+  plan:
+    type: string
+    required: true
+    allowed: ["free", "pro", "enterprise"]
+
+  lifetime_value:
+    type: float
+    min: 0
+
+  is_active:
+    type: boolean
+    required: true
